@@ -65,6 +65,39 @@ final class TokenStoreTests: XCTestCase {
         try? store.clear()
     }
 
+    /// An overwrite updates the one item in place, and tokens stay on this
+    /// device: never "after first unlock" alone, which an encrypted backup
+    /// carries to another device.
+    func testKeychainItemIsThisDeviceOnly() throws {
+        let service = "dev.groo.test.\(UUID().uuidString)"
+        let store = KeychainTokenStore(service: service, accessGroup: nil)
+        defer { try? store.clear() }
+        do {
+            try store.save(sampleTokens())
+        } catch GrooAuthError.transport(let message) where message.contains("-34018") || message.lowercased().contains("missingentitlement") {
+            throw XCTSkip("Keychain unavailable in this environment (errSecMissingEntitlement): \(message)")
+        }
+        try store.save(sampleTokens(user: GrooUser(sub: "xyz789", email: "z@y.com", name: "Zed")))
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: "groo_oauth_tokens",
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+        ]
+        var result: AnyObject?
+        XCTAssertEqual(SecItemCopyMatching(query as CFDictionary, &result), errSecSuccess)
+        let items = try XCTUnwrap(result as? [[String: Any]])
+        XCTAssertEqual(items.count, 1, "one item, updated in place")
+        // The macOS file-based keychain `swift test` uses records no
+        // accessibility at all (none returned, seen 2026-12-03); the value is
+        // checked wherever the data-protection keychain is used (iOS).
+        if let accessible = items.first?[kSecAttrAccessible as String] as? String {
+            XCTAssertEqual(accessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
+        }
+    }
+
     // MARK: - InMemoryTokenStore
 
     func testInMemoryRoundTripSaveLoadClear() throws {

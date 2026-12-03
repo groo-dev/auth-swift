@@ -110,26 +110,38 @@ public final class KeychainTokenStore: TokenStoring {
         }
     }
 
-    /// Delete-then-add of one generic-password item.
+    /// Writes one generic-password item in a single keychain call: an update
+    /// in place, or an add when there is nothing to update.
+    ///
+    /// It used to delete, then add. A process ended between the two lost the
+    /// item, and with it the session; an iOS AutoFill extension is ended the
+    /// moment it answers, so that window was real. Two writers racing to add
+    /// are settled by updating the item the other one just added.
+    ///
+    /// Accessible after first unlock, **this device only**: tokens never move
+    /// to another device in a backup (Pass, 2026-12-03 security review).
     private func upsert(account: String, data: Data) throws {
-        let deleteStatus = SecItemDelete(baseQuery(account: account) as CFDictionary)
-        guard deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound else {
-            GrooAuthLog.token.error("keychain upsert account=\(account, privacy: .public): delete status=\(deleteStatus, privacy: .public) service=\(self.service, privacy: .public) group=\(self.accessGroup ?? "nil", privacy: .public) (aborting before add)")
-            throw GrooAuthError.transport("keychain upsert-delete \(account) \(deleteStatus)")
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        var status = SecItemUpdate(baseQuery(account: account) as CFDictionary, attributes as CFDictionary)
+        var step = "update"
+        if status == errSecItemNotFound {
+            step = "add"
+            var addQuery = baseQuery(account: account)
+            addQuery.merge(attributes) { $1 }
+            status = SecItemAdd(addQuery as CFDictionary, nil)
+            if status == errSecDuplicateItem {
+                step = "add raced, update"
+                status = SecItemUpdate(baseQuery(account: account) as CFDictionary, attributes as CFDictionary)
+            }
         }
-
-        var addQuery = baseQuery(account: account)
-        addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-
-        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-        // This is the prime suspect for a macOS sandbox/entitlement failure:
-        // a non-zero addStatus here (e.g. -34018 errSecMissingEntitlement)
-        // means the item never actually landed in the keychain even though
-        // signIn() looked like it completed.
-        GrooAuthLog.token.notice("keychain upsert account=\(account, privacy: .public): delete status=\(deleteStatus, privacy: .public) add status=\(addStatus, privacy: .public) service=\(self.service, privacy: .public) group=\(self.accessGroup ?? "nil", privacy: .public)")
-        guard addStatus == errSecSuccess else {
-            throw GrooAuthError.transport("keychain save \(addStatus)")
+        // A non-zero status here (e.g. -34018 errSecMissingEntitlement) means
+        // the item never landed, even though signIn() looked like it completed.
+        GrooAuthLog.token.notice("keychain upsert account=\(account, privacy: .public): \(step, privacy: .public) status=\(status, privacy: .public) service=\(self.service, privacy: .public) group=\(self.accessGroup ?? "nil", privacy: .public)")
+        guard status == errSecSuccess else {
+            throw GrooAuthError.transport("keychain save \(status)")
         }
     }
 
