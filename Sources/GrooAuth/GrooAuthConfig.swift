@@ -7,12 +7,22 @@ public struct GrooAuthConfig: Sendable {
     public let scopes: [String]
     public let keychainService: String
     public let keychainAccessGroup: String?
+    /// RFC 8707 resource indicator: the API surface this app's tokens are for,
+    /// e.g. `https://azan.groo.dev`. Sent as `resource` on both authorize URLs,
+    /// the authorization_code exchange and every refresh — never to /userinfo,
+    /// /revoke or logout. The Groo issuer issues `aud` as this surface and binds
+    /// it to the token family; with `nil` it issues the Accounts surface, whose
+    /// introspection drops other applications' scopes. `nil` sends nothing, so a
+    /// client that never names an API sends exactly what it sent before.
+    public let resource: URL?
 
     public init(issuer: URL, clientId: String, redirectURI: String, scopes: [String],
-                keychainService: String, keychainAccessGroup: String? = nil) {
+                keychainService: String, keychainAccessGroup: String? = nil,
+                resource: URL? = nil) {
         self.issuer = issuer; self.clientId = clientId; self.redirectURI = redirectURI
         self.scopes = scopes; self.keychainService = keychainService
         self.keychainAccessGroup = keychainAccessGroup
+        self.resource = resource
     }
     var scopeString: String { scopes.joined(separator: " ") }
     var callbackScheme: String { String(redirectURI.prefix(while: { $0 != ":" })) }

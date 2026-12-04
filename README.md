@@ -79,6 +79,35 @@ let config = GrooAuthConfig(
 
 > **Redirect URI.** Use a private-use scheme (e.g. `com.example.app://oauth-callback`) registered with your provider for this client. You do **not** need to add it to `Info.plist` — `ASWebAuthenticationSession` intercepts the callback. Request the `offline_access` scope to receive a refresh token.
 
+### 1b. Naming the API (resource)
+
+If your app calls its own API — not just sign-in and the account screen — name
+that API's surface URL as `resource` ([RFC 8707](https://www.rfc-editor.org/rfc/rfc8707)):
+
+```swift
+let config = GrooAuthConfig(
+    issuer: URL(string: "https://accounts.groo.dev")!,
+    clientId: "app_your_public_client_id",
+    redirectURI: "com.example.app://oauth-callback",
+    scopes: ["openid", "profile", "email", "offline_access"],   // plus your API's scopes
+    keychainService: "com.example.app.auth",
+    resource: URL(string: "https://azan.groo.dev")!   // the API's surface URL
+)
+```
+
+- **When to set it:** whenever the access token is presented to an API other than
+  the Accounts surface. The Groo issuer issues `aud` as the surface you name; with
+  none named it issues the Accounts surface, and introspection then treats the
+  token as an Accounts token and drops your API's scopes.
+- **Which value:** the surface URL your API knows itself by — the origin it
+  validates `aud` against (e.g. `https://azan.groo.dev`), not the issuer.
+- **What it binds:** the SDK sends it on both authorize requests (browser and
+  passkey), the code exchange and every refresh. The identity server binds it to
+  the token family at sign-in; refreshes repeat the same value, which is harmless.
+  It is never sent to `/userinfo`, revocation or logout.
+- **Leave it `nil`** (the default) for an identity-only app. Nothing is sent and
+  every request is exactly what it was before this option existed.
+
 ### 2. Create a session
 
 ```swift
@@ -272,7 +301,7 @@ case .clearedButRevokeFailed(let reason):
 | Type | Role |
 |---|---|
 | `GrooAuthSession` (`actor`) | The entry point — `signIn`, `signInWithPasskey`, `signOut`, `accessToken`, `forceRefreshAccessToken`, `accountRequest`, `currentState`, `stateStream`. |
-| `GrooAuthConfig` | Issuer, client ID, redirect URI, scopes, keychain service/access group. |
+| `GrooAuthConfig` | Issuer, client ID, redirect URI, scopes, keychain service/access group, optional `resource` (RFC 8707). |
 | `GrooUser` | `sub`, `email`, `name` from the verified ID token. |
 | `GrooAuthState` | `.signedOut` / `.signedIn(GrooUser)` / `.reauthRequired(GrooUser)`. |
 | `SignOutResult` | `.revokedAndCleared` / `.clearedButRevokeFailed(reason:)`. |

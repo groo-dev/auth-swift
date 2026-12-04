@@ -274,11 +274,11 @@ public actor GrooAuthSession {
             throw outcome
         }
         do {
-            let response = try await requestToken(parameters: [
+            let response = try await requestToken(parameters: withResource([
                 "grant_type": "refresh_token",
                 "refresh_token": tokens.refreshToken,
                 "client_id": config.clientId,
-            ])
+            ]))
             if sessionChanged(since: tokens) { return }
             let stored = StoredTokens(
                 accessToken: response.access_token,
@@ -399,7 +399,7 @@ public actor GrooAuthSession {
                 URLQueryItem(name: "nonce", value: nonce),
                 URLQueryItem(name: "code_challenge", value: challenge),
                 URLQueryItem(name: "code_challenge_method", value: "S256"),
-            ]
+            ] + resourceQueryItems
             // OIDC `prompt`. Omitted by default so a workspace's apps keep single
             // sign-on: with a live browser session and existing consent the issuer
             // returns a code with no screen, which is the behaviour every other
@@ -771,7 +771,7 @@ public actor GrooAuthSession {
             URLQueryItem(name: "code_challenge", value: challenge),
             URLQueryItem(name: "code_challenge_method", value: "S256"),
             URLQueryItem(name: "auth_ticket", value: ticket),
-        ]
+        ] + resourceQueryItems
         guard let url = components.url else {
             throw GrooAuthError.invalidResponse("failed to construct authorization URL")
         }
@@ -821,13 +821,13 @@ public actor GrooAuthSession {
     /// and `id_token` verification right.
     private func redeemCode(_ code: String, verifier: String, nonce: String, doc: DiscoveryDocument) async throws -> GrooUser {
         GrooAuthLog.signin.notice("redeemCode: token exchange start")
-        let response = try await requestToken(parameters: [
+        let response = try await requestToken(parameters: withResource([
             "grant_type": "authorization_code",
             "code": code,
             "redirect_uri": config.redirectURI,
             "client_id": config.clientId,
             "code_verifier": verifier,
-        ])
+        ]))
         GrooAuthLog.signin.notice("redeemCode: token exchange done")
 
         guard let idToken = response.id_token else {
@@ -1167,6 +1167,25 @@ public actor GrooAuthSession {
         } catch {
             return "end-session request failed: \(error)"
         }
+    }
+
+    // MARK: - Resource indicator (RFC 8707)
+
+    /// `resource` for an authorize URL, or nothing when the config names no API.
+    /// Only the two authorize URLs use this; /userinfo, /revoke and logout never do.
+    private var resourceQueryItems: [URLQueryItem] {
+        guard let resource = config.resource else { return [] }
+        return [URLQueryItem(name: "resource", value: resource.absoluteString)]
+    }
+
+    /// Adds `resource` to a token-endpoint grant (authorization_code and
+    /// refresh_token) when the config names an API; otherwise returns `parameters`
+    /// untouched, so the request is byte-for-byte what it was without the field.
+    private func withResource(_ parameters: [String: String]) -> [String: String] {
+        guard let resource = config.resource else { return parameters }
+        var parameters = parameters
+        parameters["resource"] = resource.absoluteString
+        return parameters
     }
 
     // MARK: - Token exchange (shared by refresh + signIn)
