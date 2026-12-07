@@ -236,8 +236,20 @@ public actor GrooAuthSession {
     /// issuer's original `.protocolError` when the store's `clear()` is a no-op
     /// (the state is then still `.signedIn`). With no tokens left it throws
     /// `.reauthRequired` if an identity is kept, else `.signedOut`.
-    public func forceRefreshAccessToken() async throws -> String {
-        try await refresh()
+    ///
+    /// `rejectedAccessToken` is the token the server answered `401` to. It
+    /// matters only with `GrooAuthConfig.refreshLockURL` set: there, a forced
+    /// refresh that finds a DIFFERENT access token stored once it holds the lock
+    /// returns that one instead — another process already refreshed. `nil`
+    /// means "the token stored now", which is right when this process handed it
+    /// out.
+    public func forceRefreshAccessToken(rejectedAccessToken: String? = nil) async throws -> String {
+        if config.refreshLockURL != nil {
+            let rejected = try rejectedAccessToken ?? tokenStore.load()?.accessToken
+            try await refresh(.rejected(rejected))
+        } else {
+            try await refresh()
+        }
         guard let refreshed = try tokenStore.load() else {
             throw noSessionError()
         }
@@ -255,18 +267,97 @@ public actor GrooAuthSession {
     /// already-installed task and awaits it too. Net effect: exactly one
     /// `performRefresh()` (and therefore exactly one token-endpoint request) no
     /// matter how many callers raced in. Never auto-retries on failure.
-    func refresh() async throws {
+    func refresh(_ reason: RefreshReason = .expired) async throws {
         if let existing = refreshTask {
             try await existing.value
             return
         }
-        let task = Task { try await self.performRefresh() }
+        let task = Task { try await self.performRefresh(reason) }
         refreshTask = task
         defer { refreshTask = nil }
         try await task.value
     }
 
-    private func performRefresh() async throws {
+    /// Why a refresh was asked for, which decides when another process's
+    /// refresh makes this one unnecessary (see `refreshAcrossProcesses`).
+    enum RefreshReason: Sendable {
+        /// The stored access token is expired or within 60 s of it.
+        case expired
+        /// The server answered 401 to this access token (`nil`: none was stored).
+        case rejected(String?)
+    }
+
+    private func performRefresh(_ reason: RefreshReason) async throws {
+        guard let lockURL = config.refreshLockURL else {
+            return try await refreshWithIssuer(timeout: nil)
+        }
+        try await refreshAcrossProcesses(lockURL: lockURL, reason: reason)
+    }
+
+    /// Refresh when other processes (an app's extensions) share this sign-in.
+    ///
+    /// The issuer rotates the refresh token on every use and treats a replay as
+    /// theft, revoking the whole sign-in. So the refresh happens under a lock
+    /// every process takes, and the stored tokens are READ AGAIN under it: if
+    /// another process refreshed while this one waited, its result is used and
+    /// the issuer is not called. A forced refresh (after a 401) still refreshes
+    /// a token that looks valid, but only if it is the token that was refused.
+    ///
+    /// The whole of it runs inside a background activity, and the token request
+    /// times out in 30 s, so iOS does not suspend this process while it holds
+    /// the lock; if the system ends the activity anyway, the refresh is
+    /// cancelled and the lock released.
+    private func refreshAcrossProcesses(lockURL: URL, reason: RefreshReason) async throws {
+        GrooAuthLog.signin.notice("performRefresh: start (cross-process)")
+        guard let startedWith = try tokenStore.load() else {
+            let outcome = noSessionError()
+            GrooAuthLog.signin.notice("performRefresh: no stored tokens, outcome=\(String(describing: outcome), privacy: .public)")
+            throw outcome
+        }
+        // Fetched before the lock so a first-run discovery fetch is not part of
+        // the time the lock is held.
+        _ = try await loadDiscovery()
+
+        let work = Task { try await self.refreshUnderLock(lockURL: lockURL, startedWith: startedWith, reason: reason) }
+        let activity = BackgroundActivity.begin(reason: "Groo sign-in token refresh") { work.cancel() }
+        defer { activity.end() }
+        try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
+    }
+
+    private func refreshUnderLock(lockURL: URL, startedWith: StoredTokens, reason: RefreshReason) async throws {
+        try await CrossProcessLock(url: lockURL).withLock {
+            guard let current = try tokenStore.load() else {
+                let outcome = noSessionError()
+                GrooAuthLog.signin.notice("performRefresh: tokens gone once the lock was held, outcome=\(String(describing: outcome), privacy: .public)")
+                throw outcome
+            }
+            if current.refreshToken != startedWith.refreshToken {
+                GrooAuthLog.signin.notice("performRefresh: another process refreshed, using its tokens")
+                return
+            }
+            switch reason {
+            case .expired:
+                if current.expiresAt.timeIntervalSince(now()) > 60 {
+                    GrooAuthLog.signin.notice("performRefresh: stored token now valid, not refreshing")
+                    return
+                }
+            case .rejected(let rejected):
+                if current.accessToken != rejected {
+                    GrooAuthLog.signin.notice("performRefresh: stored token is not the rejected one, not refreshing")
+                    return
+                }
+            }
+            try await refreshWithIssuer(timeout: 30)
+        }
+    }
+
+    /// Presents the stored refresh token to the issuer and stores the result.
+    /// `timeout` bounds the token request; `nil` keeps the request's default.
+    private func refreshWithIssuer(timeout: TimeInterval?) async throws {
         GrooAuthLog.signin.notice("performRefresh: start")
         guard let tokens = try tokenStore.load() else {
             let outcome = noSessionError()
@@ -278,7 +369,7 @@ public actor GrooAuthSession {
                 "grant_type": "refresh_token",
                 "refresh_token": tokens.refreshToken,
                 "client_id": config.clientId,
-            ]))
+            ]), timeout: timeout)
             if sessionChanged(since: tokens) { return }
             let stored = StoredTokens(
                 accessToken: response.access_token,
@@ -1193,9 +1284,9 @@ public actor GrooAuthSession {
     /// POSTs a form-encoded grant request to the discovery-provided token endpoint
     /// and decodes the result. Used for both `grant_type=refresh_token` (`refresh`)
     /// and `grant_type=authorization_code` (`signIn`).
-    func requestToken(parameters: [String: String]) async throws -> TokenResponse {
+    func requestToken(parameters: [String: String], timeout: TimeInterval? = nil) async throws -> TokenResponse {
         let doc = try await loadDiscovery()
-        let (data, response) = try await postForm(url: doc.tokenEndpoint, parameters: parameters)
+        let (data, response) = try await postForm(url: doc.tokenEndpoint, parameters: parameters, timeout: timeout)
         GrooAuthLog.signin.notice("signIn/refresh: token exchange HTTP done status=\(response.statusCode, privacy: .public)")
         guard response.statusCode == 200 else {
             throw Self.tokenEndpointError(status: response.statusCode, body: data)
@@ -1229,8 +1320,9 @@ public actor GrooAuthSession {
     /// POSTs a form-encoded body to `url` via the shared transport and returns the
     /// raw response. Shared plumbing for the token endpoint (`requestToken`) and
     /// the revocation endpoint (`signOut`).
-    private func postForm(url: URL, parameters: [String: String]) async throws -> (Data, HTTPURLResponse) {
+    private func postForm(url: URL, parameters: [String: String], timeout: TimeInterval? = nil) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: url)
+        if let timeout { request.timeoutInterval = timeout }
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = Self.formEncode(parameters)

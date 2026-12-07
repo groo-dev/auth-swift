@@ -37,14 +37,37 @@ final class TokenStoreTests: XCTestCase {
     func testKeychainLoadWhenAbsentReturnsNil() throws {
         let service = "dev.groo.test.\(UUID().uuidString)"
         let store = KeychainTokenStore(service: service, accessGroup: nil)
-        XCTAssertNil(try store.load())
+        let loaded: StoredTokens?
+        do {
+            loaded = try store.load()
+        } catch GrooAuthError.transport(let message) where message.contains("-34018") {
+            throw XCTSkip("Keychain unavailable in this environment (errSecMissingEntitlement): \(message)")
+        }
+        XCTAssertNil(loaded)
     }
 
     func testKeychainClearWhenAbsentIsIdempotent() throws {
         let service = "dev.groo.test.\(UUID().uuidString)"
         let store = KeychainTokenStore(service: service, accessGroup: nil)
+        do {
+            try store.clear()
+        } catch GrooAuthError.transport(let message) where message.contains("-34018") {
+            throw XCTSkip("Keychain unavailable in this environment (errSecMissingEntitlement): \(message)")
+        }
         XCTAssertNoThrow(try store.clear())
-        XCTAssertNoThrow(try store.clear())
+    }
+
+    /// macOS shares a keychain item between an app and its extensions only
+    /// through the data protection keychain; iOS has no other, and its queries
+    /// stay exactly as they were.
+    func testKeychainQueriesUseTheDataProtectionKeychainOnMacOSOnly() {
+        let query = KeychainTokenStore(service: "dev.groo.test", accessGroup: "TEAM.group.x").baseQuery()
+        #if os(macOS)
+        XCTAssertEqual(query[kSecUseDataProtectionKeychain as String] as? Bool, true)
+        #else
+        XCTAssertNil(query[kSecUseDataProtectionKeychain as String])
+        #endif
+        XCTAssertEqual(query[kSecAttrAccessGroup as String] as? String, "TEAM.group.x")
     }
 
     func testKeychainSaveOverwritesExisting() throws {

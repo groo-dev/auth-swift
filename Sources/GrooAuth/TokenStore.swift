@@ -64,7 +64,7 @@ public final class KeychainTokenStore: TokenStoring {
         self.accessGroup = accessGroup
     }
 
-    private func baseQuery(account: String = KeychainTokenStore.account) -> [String: Any] {
+    func baseQuery(account: String = KeychainTokenStore.account) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -73,6 +73,13 @@ public final class KeychainTokenStore: TokenStoring {
         if let accessGroup {
             query[kSecAttrAccessGroup as String] = accessGroup
         }
+        #if os(macOS)
+        // The file-based login keychain ignores access groups, so on macOS an
+        // app and its extensions can share these tokens only through the data
+        // protection keychain — the one iOS always uses. Without it each
+        // process would hold a sign-in of its own and refresh it on its own.
+        query[kSecUseDataProtectionKeychain as String] = true
+        #endif
         return query
     }
 

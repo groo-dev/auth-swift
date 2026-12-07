@@ -15,14 +15,23 @@ public struct GrooAuthConfig: Sendable {
     /// introspection drops other applications' scopes. `nil` sends nothing, so a
     /// client that never names an API sends exactly what it sent before.
     public let resource: URL?
+    /// A file every process sharing this sign-in can open — an app and its
+    /// extensions name the same path in their shared App Group container.
+    /// When set, refreshes take an exclusive lock on it and re-read the stored
+    /// tokens under that lock, so two processes never present the same refresh
+    /// token: the Groo issuer rotates refresh tokens on every use and treats a
+    /// replayed one as theft, revoking the whole sign-in. `nil` keeps refresh
+    /// single-flight within this process only, exactly as before.
+    public let refreshLockURL: URL?
 
     public init(issuer: URL, clientId: String, redirectURI: String, scopes: [String],
                 keychainService: String, keychainAccessGroup: String? = nil,
-                resource: URL? = nil) {
+                resource: URL? = nil, refreshLockURL: URL? = nil) {
         self.issuer = issuer; self.clientId = clientId; self.redirectURI = redirectURI
         self.scopes = scopes; self.keychainService = keychainService
         self.keychainAccessGroup = keychainAccessGroup
         self.resource = resource
+        self.refreshLockURL = refreshLockURL
     }
     var scopeString: String { scopes.joined(separator: " ") }
     var callbackScheme: String { String(redirectURI.prefix(while: { $0 != ":" })) }
