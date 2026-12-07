@@ -56,6 +56,11 @@ public actor GrooAuthSession {
 
     func setSignOutRefreshWaitForTesting(_ wait: Duration) { signOutRefreshWait = wait }
 
+    /// Keeps the process alive around a cross-process refresh (test seam, not API).
+    private var activityRunner: ActivityRunning = ProcessInfoActivityRunner()
+
+    func setActivityRunnerForTesting(_ runner: ActivityRunning) { activityRunner = runner }
+
     /// Subscribers to `stateStream`, keyed so a dropped subscriber's continuation
     /// can be pruned individually (see `stateStream`'s `onTermination`).
     /// `publish` fans a state change out to all of them.
@@ -240,9 +245,14 @@ public actor GrooAuthSession {
     /// `rejectedAccessToken` is the token the server answered `401` to. It
     /// matters only with `GrooAuthConfig.refreshLockURL` set: there, a forced
     /// refresh that finds a DIFFERENT access token stored once it holds the lock
-    /// returns that one instead — another process already refreshed. `nil`
-    /// means "the token stored now", which is right when this process handed it
-    /// out.
+    /// returns that one instead — another process already refreshed.
+    ///
+    /// **Callers sharing a sign-in across processes should pass it.** `nil`
+    /// means "the token stored now", read when this call starts. If another
+    /// process refreshed between the 401 and this call, the token stored now is
+    /// already the new one, `nil` names it as rejected, and this refreshes again
+    /// — safe (it presents the current refresh token, under the lock) but an
+    /// unnecessary rotation.
     public func forceRefreshAccessToken(rejectedAccessToken: String? = nil) async throws -> String {
         if config.refreshLockURL != nil {
             let rejected = try rejectedAccessToken ?? tokenStore.load()?.accessToken
@@ -318,9 +328,28 @@ public actor GrooAuthSession {
         // the time the lock is held.
         _ = try await loadDiscovery()
 
-        let work = Task { try await self.refreshUnderLock(lockURL: lockURL, startedWith: startedWith, reason: reason) }
-        let activity = BackgroundActivity.begin(reason: "Groo sign-in token refresh") { work.cancel() }
+        // The activity begins BEFORE the work exists, so the process is kept
+        // alive from before the lock is requested; an expiry that arrives first
+        // is remembered by the box and cancels the work as soon as it is set.
+        //
+        // An expiry that lands after the issuer rotated the refresh token but
+        // before the successor is saved loses the successor: the store keeps
+        // the consumed token. That recovers by itself if the next refresh comes
+        // within the issuer's 120 s grace window (REFRESH_REPLAY_TTL in
+        // runtime's oauth.service.ts), which answers a replay with the same
+        // successor; after it, the replay reads as theft and the sign-in is
+        // revoked. Holding the lock past expiry instead would risk 0xdead10cc
+        // for every process sharing the sign-in, so the narrow window is the
+        // cheaper failure.
+        let box = CancelBox()
+        let activity = BackgroundActivity.begin(reason: "Groo sign-in token refresh",
+                                                runner: activityRunner) { box.cancel() }
         defer { activity.end() }
+        let work = Task {
+            try await self.refreshUnderLock(lockURL: lockURL, startedWith: startedWith,
+                                            reason: reason, activity: activity)
+        }
+        box.set(work)
         try await withTaskCancellationHandler {
             try await work.value
         } onCancel: {
@@ -328,8 +357,9 @@ public actor GrooAuthSession {
         }
     }
 
-    private func refreshUnderLock(lockURL: URL, startedWith: StoredTokens, reason: RefreshReason) async throws {
-        try await CrossProcessLock(url: lockURL).withLock {
+    private func refreshUnderLock(lockURL: URL, startedWith: StoredTokens, reason: RefreshReason,
+                                  activity: BackgroundActivity) async throws {
+        try await CrossProcessLock(url: lockURL).withLock(onRelease: { activity.lockReleased() }) {
             guard let current = try tokenStore.load() else {
                 let outcome = noSessionError()
                 GrooAuthLog.signin.notice("performRefresh: tokens gone once the lock was held, outcome=\(String(describing: outcome), privacy: .public)")
@@ -357,6 +387,30 @@ public actor GrooAuthSession {
 
     /// Presents the stored refresh token to the issuer and stores the result.
     /// `timeout` bounds the token request; `nil` keeps the request's default.
+    /// Runs a token-store write under the cross-process refresh lock when one is
+    /// configured, so a refresh in another process — which re-reads, calls the
+    /// issuer and saves, all under that lock — cannot save its family back
+    /// over a sign-out or a new sign-in that landed in between. If the lock
+    /// cannot be had (open failed, cancelled while waiting, or another process
+    /// held it past its timeout) the write happens anyway: a sign-out that does not clear is
+    /// worse than the race. Not for writes already under the lock (the refresh
+    /// path itself): a second `flock` on a new descriptor would wait on this
+    /// process's own lock.
+    private func withStoreLock(_ write: () throws -> Void) async throws {
+        guard let lockURL = config.refreshLockURL else { return try write() }
+        var wrote = false
+        do {
+            try await CrossProcessLock(url: lockURL).withLock {
+                wrote = true
+                try write()
+            }
+        } catch {
+            if wrote { throw error }
+            GrooAuthLog.token.error("store write without the refresh lock: \(String(describing: error), privacy: .public)")
+            try write()
+        }
+    }
+
     private func refreshWithIssuer(timeout: TimeInterval?) async throws {
         GrooAuthLog.signin.notice("performRefresh: start")
         guard let tokens = try tokenStore.load() else {
@@ -944,7 +998,7 @@ public actor GrooAuthSession {
             user: user
         )
         GrooAuthLog.signin.notice("redeemCode: tokenStore.save start")
-        try tokenStore.save(stored)
+        try await withStoreLock { try tokenStore.save(stored) }
         GrooAuthLog.signin.notice("redeemCode: tokenStore.save done")
 
         publish(.signedIn(user))
@@ -1159,7 +1213,7 @@ public actor GrooAuthSession {
         GrooAuthLog.signin.notice("signOut: revoke result=\(revokeFailureReason == nil ? "ok" : "failed", privacy: .public)")
 
         do {
-            try tokenStore.clear()
+            try await withStoreLock { try tokenStore.clear() }
         } catch {
             // Clearing failed too — the most serious outcome. Still publish
             // .signedOut (the app-visible state is "signed out" either way) and

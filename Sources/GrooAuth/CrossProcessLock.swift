@@ -38,15 +38,18 @@ public struct CrossProcessLock: Sendable {
     /// Runs `body` while holding the lock. The lock is released and the file
     /// closed on every exit: a return, a throw, or cancellation (which reaches
     /// here as one of the two). A task cancelled while still waiting throws
-    /// `CancellationError` without running `body`.
+    /// `CancellationError` without running `body`. `onRelease` runs once the
+    /// lock is released and the file closed — only if it was acquired.
     public func withLock<T>(
         isolation: isolated (any Actor)? = #isolation,
+        onRelease: (@Sendable () -> Void)? = nil,
         _ body: () async throws -> T
     ) async throws -> T {
         let fd = try await acquire()
         defer {
             flock(fd, LOCK_UN)
             close(fd)
+            onRelease?()
         }
         return try await body()
     }

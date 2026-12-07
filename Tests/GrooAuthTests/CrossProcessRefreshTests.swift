@@ -6,13 +6,19 @@ import XCTest
 /// keychain item: every `load()` reads what the other last wrote.
 private final class FileTokenStore: TokenStoring, @unchecked Sendable {
     private let url: URL
-    init(url: URL) { self.url = url }
+    /// Runs inside `save`, before the write: lets a test pause a writer there.
+    private let beforeSave: (@Sendable () -> Void)?
+    init(url: URL, beforeSave: (@Sendable () -> Void)? = nil) {
+        self.url = url
+        self.beforeSave = beforeSave
+    }
 
     func load() throws -> StoredTokens? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try JSONDecoder().decode(StoredTokens.self, from: data)
     }
     func save(_ tokens: StoredTokens) throws {
+        beforeSave?()
         try JSONEncoder().encode(tokens).write(to: url, options: .atomic)
     }
     func clear() throws { try? FileManager.default.removeItem(at: url) }
@@ -116,7 +122,7 @@ final class CrossProcessRefreshTests: XCTestCase {
     }
 
     /// One "process": its own session and its own store instance over the shared file.
-    private func process(_ issuer: RotatingIssuer, lock: URL?) -> GrooAuthSession {
+    private func process(_ issuer: HTTPTransporting, lock: URL?) -> GrooAuthSession {
         GrooAuthSession(config: config(lock: lock), tokenStore: FileTokenStore(url: storeURL),
                         transport: issuer, webAuthenticator: StubWebAuthenticator(), now: { Date() })
     }
@@ -231,6 +237,61 @@ final class CrossProcessRefreshTests: XCTestCase {
         XCTAssertEqual(token, "B")
     }
 
+    // MARK: - Suspension and sign-out
+
+    /// The system ends the background activity while a refresh holds the lock.
+    /// The expiry callback must not return — and so let iOS suspend the process
+    /// — until the cancelled refresh has released the lock (0xdead10cc).
+    func testExpiryDoesNotReturnUntilTheLockIsReleased() async throws {
+        try FileTokenStore(url: storeURL).save(tokens(access: "old", refresh: "r1", expiresIn: -10))
+        let issuer = HangingIssuer(unwind: 0.3)
+        let runner = FakeActivityRunner()
+        let session = process(issuer, lock: lockURL)
+        await session.setActivityRunnerForTesting(runner)
+
+        let refresh = Task { try await session.accessToken() }
+        for await _ in issuer.arrived.stream { break }   // the lock is held now
+
+        let lockFreeWhenExpiryReturned = await runner.expire(probing: lockURL)
+
+        XCTAssertTrue(lockFreeWhenExpiryReturned,
+                      "the expiry callback returned while this process still held the lock")
+        let result = await refresh.result
+        XCTAssertThrowsError(try result.get(), "an expired refresh is cancelled")
+        XCTAssertEqual(try FileTokenStore(url: storeURL).load()?.refreshToken, "r1")
+    }
+
+    /// One process signs out while another is mid-refresh, paused just before
+    /// it saves the new family. The sign-out's clear must wait for that save and
+    /// then clear it — not clear first and have the old family written back.
+    func testSignOutInAnotherProcessIsNotUndoneByAnInFlightRefresh() async throws {
+        try FileTokenStore(url: storeURL).save(tokens(access: "old", refresh: "r1", expiresIn: -10))
+        let issuer = RotatingIssuer(currentRefresh: "r1", delay: .zero)
+        let inSave = DispatchSemaphore(value: 0)
+        let resumeSave = DispatchSemaphore(value: 0)
+        let pausingStore = FileTokenStore(url: storeURL, beforeSave: {
+            inSave.signal()
+            resumeSave.wait()
+        })
+        let refresher = GrooAuthSession(config: config(lock: lockURL), tokenStore: pausingStore,
+                                        transport: issuer, webAuthenticator: StubWebAuthenticator(),
+                                        now: { Date() })
+        let signingOut = process(issuer, lock: lockURL)
+
+        let refresh = Task { try await refresher.accessToken() }
+        await withCheckedContinuation { c in
+            DispatchQueue.global().async { inSave.wait(); c.resume() }
+        }
+        let signOut = Task { await signingOut.signOut() }
+        try await Task.sleep(for: .milliseconds(150))
+        resumeSave.signal()
+        _ = try await refresh.value
+        _ = await signOut.value
+
+        XCTAssertNil(try FileTokenStore(url: storeURL).load(),
+                     "the refresh wrote its tokens back over the sign-out")
+    }
+
     // MARK: - The lock itself
 
     func testTheLockExcludesASecondHolderUntilReleased() async throws {
@@ -315,6 +376,65 @@ final class CrossProcessRefreshTests: XCTestCase {
         try await CrossProcessLock(url: lockURL).withLock {}
         let attributes = try FileManager.default.attributesOfItem(atPath: lockURL.path)
         XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.int16Value, 0o600)
+    }
+}
+
+/// A token endpoint that never answers: the request waits until cancelled and
+/// then takes `unwind` to fail, the way a real request does not stop the
+/// instant it is cancelled. Announces each arrival on `arrived`.
+private final class HangingIssuer: HTTPTransporting, @unchecked Sendable {
+    let arrived = AsyncStream<Void>.makeStream()
+    private let unwind: TimeInterval
+    init(unwind: TimeInterval) { self.unwind = unwind }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let url = request.url!.absoluteString
+        if url == RotatingIssuer.discoveryURL {
+            return try await RotatingIssuer(currentRefresh: "").send(request)
+        }
+        arrived.continuation.yield()
+        do {
+            try await Task.sleep(for: .seconds(30))
+        } catch {
+            let unwind = self.unwind
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global().asyncAfter(deadline: .now() + unwind) { c.resume() }
+            }
+            throw error
+        }
+        throw GrooAuthError.transport("unreachable")
+    }
+
+    func sendWithoutFollowingRedirects(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try await send(request)
+    }
+}
+
+/// Stands in for `performExpiringActivity`: runs `block(false)` on its own
+/// thread, and `expire()` delivers `block(true)` the way the system does when
+/// it is about to suspend the process.
+private final class FakeActivityRunner: ActivityRunning, @unchecked Sendable {
+    private let lock = NSLock()
+    private var block: (@Sendable (Bool) -> Void)?
+
+    func run(reason: String, _ block: @escaping @Sendable (Bool) -> Void) {
+        lock.withLock { self.block = block }
+        Thread.detachNewThread { block(false) }
+    }
+
+    /// Delivers the expiry and, the moment its callback returns, probes whether
+    /// the lock file is free — what iOS would find on suspending the process.
+    func expire(probing lockURL: URL) async -> Bool {
+        let block = lock.withLock { self.block }!
+        return await withCheckedContinuation { c in
+            Thread.detachNewThread {
+                block(true)
+                let fd = open(lockURL.path, O_RDWR)
+                let free = fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0
+                if fd >= 0 { flock(fd, LOCK_UN); close(fd) }
+                c.resume(returning: free)
+            }
+        }
     }
 }
 
