@@ -58,10 +58,19 @@ public final class KeychainTokenStore: TokenStoring {
 
     private let service: String
     private let accessGroup: String?
+    private let useDataProtectionKeychain: Bool
 
-    public init(service: String, accessGroup: String?) {
+    /// `useDataProtectionKeychain` matters on macOS only, where the file-based
+    /// login keychain ignores access groups: an app and its extensions can share
+    /// these tokens only through the data protection keychain, the one iOS always
+    /// uses. It needs a signed binary with an application identifier, and items
+    /// already in the login keychain are NOT found there — so turning it on for
+    /// an existing macOS app signs its users out. Off by default; iOS queries are
+    /// identical either way.
+    public init(service: String, accessGroup: String?, useDataProtectionKeychain: Bool = false) {
         self.service = service
         self.accessGroup = accessGroup
+        self.useDataProtectionKeychain = useDataProtectionKeychain
     }
 
     func baseQuery(account: String = KeychainTokenStore.account) -> [String: Any] {
@@ -74,11 +83,9 @@ public final class KeychainTokenStore: TokenStoring {
             query[kSecAttrAccessGroup as String] = accessGroup
         }
         #if os(macOS)
-        // The file-based login keychain ignores access groups, so on macOS an
-        // app and its extensions can share these tokens only through the data
-        // protection keychain — the one iOS always uses. Without it each
-        // process would hold a sign-in of its own and refresh it on its own.
-        query[kSecUseDataProtectionKeychain as String] = true
+        if useDataProtectionKeychain {
+            query[kSecUseDataProtectionKeychain as String] = true
+        }
         #endif
         return query
     }
